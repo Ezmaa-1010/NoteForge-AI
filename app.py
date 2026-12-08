@@ -83,7 +83,6 @@ def extract_text_from_uploaded_file(uploaded_file) -> str:
         paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
         return "\n".join(paragraphs)
 
-    # Fallback for other text-readable files
     return raw_bytes.decode("utf-8", errors="ignore")
 
 
@@ -267,7 +266,7 @@ with st.sidebar:
 
     model_name = st.selectbox(
         "Gemini Model",
-        options=["gemini-2.5-flash", "gemini-2.5-pro"],
+        options=["gemini-3.8-flash"],
         index=0,
     )
 
@@ -280,7 +279,7 @@ with st.sidebar:
     tts_lang_map = {
         "English": "en",
         "Urdu": "ur",
-        "Roman Urdu": "hi",  # Closest phonetic gTTS fallback when Roman Urdu is selected
+        "Roman Urdu": "hi",
     }
     tts_lang = tts_lang_map.get(output_language, "en")
 
@@ -376,7 +375,6 @@ tabs = st.tabs([
 ])
 
 source_ready = bool(st.session_state["combined_source"].strip())
-can_run = bool(api_key) and source_ready
 
 
 def ensure_ready() -> bool:
