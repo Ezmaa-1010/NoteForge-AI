@@ -1,11 +1,13 @@
 import io
 import json
 import re
+import textwrap
 import streamlit as st
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
 from gtts import gTTS
+from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader
 import docx
 import requests
@@ -40,7 +42,7 @@ st.markdown(
         border-left: 4px solid #6366f1;
         border-radius: 8px;
         padding: 16px;
-        margin-bottom: 16px;
+        margin-bottom: 12px;
         background-color: rgba(99, 102, 241, 0.06);
     }
     </style>
@@ -183,11 +185,48 @@ Source Material:
 
 
 def text_to_mp3_bytes(text: str, lang_code: str) -> bytes:
-    tts = gTTS(text=text, lang=lang_code)
+    clean_text = re.sub(r"[*#`>-]+", " ", (text or "")).strip()[:3000]
+    if not clean_text:
+        clean_text = "No narration available."
+    try:
+        tts = gTTS(text=clean_text, lang=lang_code)
+    except Exception:
+        tts = gTTS(text=clean_text, lang="en")
     buf = io.BytesIO()
     tts.write_to_fp(buf)
     buf.seek(0)
     return buf.read()
+
+
+def render_slide_image(scene_num: int, title: str, bullets: list[str], visual_note: str) -> bytes:
+    width, height = 1280, 720
+    img = Image.new("RGB", (width, height), color=(18, 22, 38))
+    draw = ImageDraw.Draw(img)
+
+    # Top accent bar & card frame
+    draw.rectangle([0, 0, width, 14], fill=(99, 102, 241))
+    draw.rounded_rectangle([48, 44, width - 48, height - 44], radius=24, fill=(28, 34, 58), outline=(79, 70, 229), width=2)
+
+    font = ImageFont.load_default()
+
+    draw.text((84, 76), f"SCENE {scene_num}", fill=(165, 180, 252), font=font)
+    wrapped_title = textwrap.fill(title or f"Scene {scene_num}", width=55)
+    draw.text((84, 106), wrapped_title, fill=(255, 255, 255), font=font)
+
+    y_cursor = 185
+    for b in (bullets or [])[:4]:
+        wrapped_b = textwrap.fill(f"• {b}", width=65)
+        draw.text((96, y_cursor), wrapped_b, fill=(226, 232, 240), font=font)
+        y_cursor += 75
+
+    if visual_note:
+        wrapped_v = textwrap.fill(f"Visual Cue: {visual_note}", width=75)
+        draw.text((84, height - 110), wrapped_v, fill=(148, 163, 184), font=font)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    out.seek(0)
+    return out.read()
 
 
 def generate_videobook_slides(client: genai.Client, model: str, source_text: str, language: str, num_slides: int) -> list[dict]:
@@ -198,7 +237,7 @@ Return ONLY valid JSON as a list of objects with keys:
 - "scene_title": short title
 - "visual_prompt": visual description / layout note for the scene
 - "on_screen_bullets": list of 2-3 short bullet strings
-- "narration": 2-3 spoken sentences explaining the scene
+- "narration": 2-3 spoken sentences explaining the scene (plain text without markdown symbols)
 
 Source Material:
 {source_text[:35000]}
@@ -242,6 +281,8 @@ for key, default in [
     ("audiobook_script", ""),
     ("audiobook_mp3", None),
     ("videobook_slides", []),
+    ("videobook_scene_audios", []),
+    ("videobook_full_mp3", None),
     ("quiz_items", []),
 ]:
     if key not in st.session_state:
@@ -270,28 +311,45 @@ with st.sidebar:
         index=0,
     )
 
-    output_language = st.selectbox(
-        "Output Language",
-        options=["English", "Urdu", "Roman Urdu"],
-        index=0,
-    )
-
-    tts_lang_map = {
+    language_tts_map = {
         "English": "en",
         "Urdu": "ur",
         "Roman Urdu": "hi",
+        "Arabic": "ar",
+        "Hindi": "hi",
+        "Turkish": "tr",
+        "French": "fr",
+        "German": "de",
+        "Spanish": "es",
+        "Persian (Farsi)": "en",
+        "Chinese (Simplified)": "zh-CN",
+        "Japanese": "ja",
+        "Korean": "ko",
+        "Russian": "ru",
+        "Portuguese": "pt",
+        "Italian": "it",
+        "Bengali": "bn",
+        "Indonesian": "id",
+        "Malay": "ms",
     }
-    tts_lang = tts_lang_map.get(output_language, "en")
+
+    output_language = st.selectbox(
+        "Output Language",
+        options=list(language_tts_map.keys()),
+        index=0,
+    )
+
+    tts_lang = language_tts_map.get(output_language, "en")
 
     st.divider()
     st.markdown("**Included Studio Modes:**")
-    st.markdown("- 📄 Summary & Notes\n- 🃏 Flashcards\n- 🕸️ Concept Graph\n- 🎧 Audio Book (MP3)\n- 🎬 Video Book Storyboard\n- 📝 Practice Quiz")
+    st.markdown("- 📄 Summary & Notes\n- 🃏 Flashcards\n- 🕸️ Concept Graph\n- 🎧 Audio Book (Full Voice MP3)\n- 🎬 Video Book (Slides + Voice)\n- 📝 Practice Quiz")
 
 
 # --- Header ---
 st.markdown('<div class="main-header">🧠 NoteForge AI</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="sub-header">NotebookLM-inspired workspace — upload files or paste links & notes to generate summaries, flashcards, concept graphs, audio books, video storyboards, and quizzes.</div>',
+    '<div class="sub-header">NotebookLM-inspired workspace — upload files or paste links & notes to generate summaries, flashcards, concept graphs, audio books, video books with voice, and quizzes.</div>',
     unsafe_allow_html=True,
 )
 
@@ -492,7 +550,7 @@ with tabs[3]:
         gen_ab = st.button("🎧 Generate Audio Book", use_container_width=True)
 
     if gen_ab and ensure_ready():
-        with st.spinner("Writing narration script & synthesizing MP3 audio..."):
+        with st.spinner("Writing narration script & synthesizing full voice MP3..."):
             try:
                 client = get_client(api_key)
                 script = generate_audiobook_script(
@@ -504,6 +562,7 @@ with tabs[3]:
                 st.error(f"Error generating audio book: {e}")
 
     if st.session_state["audiobook_mp3"]:
+        st.markdown("### 🔊 Full Audio Book Voice")
         st.audio(st.session_state["audiobook_mp3"], format="audio/mp3")
         st.download_button(
             "⬇️ Download Audio Book (.mp3)",
@@ -512,7 +571,7 @@ with tabs[3]:
             mime="audio/mpeg",
         )
     if st.session_state["audiobook_script"]:
-        with st.expander("Read Narration Script"):
+        with st.expander("Read Audio Book Script"):
             st.write(st.session_state["audiobook_script"])
 
 
@@ -527,17 +586,40 @@ with tabs[4]:
         gen_vb = st.button("🎬 Generate Video Book", use_container_width=True)
 
     if gen_vb and ensure_ready():
-        with st.spinner("Creating narrated scene-by-scene Video Book..."):
+        with st.spinner("Creating Video Book slides & generating voiceovers..."):
             try:
                 client = get_client(api_key)
                 slides = generate_videobook_slides(
                     client, model_name, st.session_state["combined_source"], output_language, num_slides
                 )
+                scene_audios = []
+                full_script_parts = []
+                for idx, slide in enumerate(slides, start=1):
+                    title = slide.get("scene_title", f"Scene {idx}")
+                    narration = (slide.get("narration", "") or "").strip()
+                    full_script_parts.append(f"{title}. {narration}")
+                    scene_audios.append(text_to_mp3_bytes(narration or title, tts_lang))
+
+                full_narration = " ".join(full_script_parts).strip()
                 st.session_state["videobook_slides"] = slides
+                st.session_state["videobook_scene_audios"] = scene_audios
+                st.session_state["videobook_full_mp3"] = text_to_mp3_bytes(full_narration, tts_lang)
             except Exception as e:
                 st.error(f"Error generating video book: {e}")
 
+    if st.session_state["videobook_full_mp3"]:
+        st.markdown("### 🎙️ Complete Video Book Voiceover")
+        st.audio(st.session_state["videobook_full_mp3"], format="audio/mp3")
+        st.download_button(
+            "⬇️ Download Full Video Voiceover (.mp3)",
+            data=st.session_state["videobook_full_mp3"],
+            file_name="noteforge_videobook_voice.mp3",
+            mime="audio/mpeg",
+        )
+        st.divider()
+
     if st.session_state["videobook_slides"]:
+        scene_audios = st.session_state.get("videobook_scene_audios", [])
         for idx, slide in enumerate(st.session_state["videobook_slides"], start=1):
             title = slide.get("scene_title", f"Scene {idx}")
             visual = slide.get("visual_prompt", "")
@@ -553,16 +635,18 @@ with tabs[4]:
                 """,
                 unsafe_allow_html=True,
             )
+
+            slide_img = render_slide_image(idx, title, bullets, visual)
+            st.image(slide_img, use_container_width=True)
+
             if bullets:
                 for b in bullets:
                     st.markdown(f"- {b}")
             if narration:
-                st.markdown(f"**Voiceover:** {narration}")
-                try:
-                    scene_mp3 = text_to_mp3_bytes(narration, tts_lang)
-                    st.audio(scene_mp3, format="audio/mp3")
-                except Exception:
-                    pass
+                st.markdown(f"**Voiceover Script:** {narration}")
+
+            if idx - 1 < len(scene_audios) and scene_audios[idx - 1]:
+                st.audio(scene_audios[idx - 1], format="audio/mp3")
             st.divider()
 
 
