@@ -1,12 +1,18 @@
 import io
 import json
+import math
+import os
 import re
+import subprocess
+import tempfile
 import textwrap
+import time
 import streamlit as st
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
 from gtts import gTTS
+import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader
 import docx
@@ -38,13 +44,6 @@ st.markdown(
         margin-bottom: 14px;
         background-color: rgba(128, 128, 128, 0.06);
     }
-    .slide-card {
-        border-left: 4px solid #6366f1;
-        border-radius: 8px;
-        padding: 16px;
-        margin-bottom: 12px;
-        background-color: rgba(99, 102, 241, 0.06);
-    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -61,6 +60,35 @@ def get_api_key() -> str | None:
 
 def get_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
+
+
+def call_gemini_with_retry(
+    client: genai.Client,
+    model: str,
+    contents: str,
+    config: types.GenerateContentConfig | None = None,
+    max_retries: int = 3,
+):
+    last_error = None
+    for attempt in range(max_retries):
+        try:
+            if config is not None:
+                return client.models.generate_content(model=model, contents=contents, config=config)
+            return client.models.generate_content(model=model, contents=contents)
+        except Exception as exc:
+            last_error = exc
+            err_str = str(exc)
+            is_transient = (
+                "503" in err_str
+                or "UNAVAILABLE" in err_str
+                or "429" in err_str
+                or "RESOURCE_EXHAUSTED" in err_str
+            )
+            if is_transient and attempt < max_retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+    raise last_error
 
 
 def extract_text_from_uploaded_file(uploaded_file) -> str:
@@ -128,7 +156,7 @@ Include:
 Source Material:
 {source_text[:45000]}
 """
-    response = client.models.generate_content(model=model, contents=prompt)
+    response = call_gemini_with_retry(client, model=model, contents=prompt)
     return response.text or "No summary generated."
 
 
@@ -141,7 +169,8 @@ Do not include markdown code fences or extra commentary.
 Source Material:
 {source_text[:40000]}
 """
-    response = client.models.generate_content(
+    response = call_gemini_with_retry(
+        client,
         model=model,
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
@@ -160,7 +189,7 @@ Avoid special unescaped quotes inside labels.
 Source Material:
 {source_text[:35000]}
 """
-    response = client.models.generate_content(model=model, contents=prompt)
+    response = call_gemini_with_retry(client, model=model, contents=prompt)
     dot = clean_dot_output(response.text or "")
     if "digraph" not in dot:
         dot = 'digraph ConceptMap {\n  "Main Topic" -> "Key Idea 1";\n  "Main Topic" -> "Key Idea 2";\n}'
@@ -180,7 +209,7 @@ Rules:
 Source Material:
 {source_text[:35000]}
 """
-    response = client.models.generate_content(model=model, contents=prompt)
+    response = call_gemini_with_retry(client, model=model, contents=prompt)
     return response.text or ""
 
 
@@ -198,41 +227,241 @@ def text_to_mp3_bytes(text: str, lang_code: str) -> bytes:
     return buf.read()
 
 
-def render_slide_image(scene_num: int, title: str, bullets: list[str], visual_note: str) -> bytes:
+def get_audio_duration_seconds(ffmpeg_exe: str, audio_path: str) -> float:
+    proc = subprocess.run(
+        [ffmpeg_exe, "-i", audio_path],
+        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr)
+    if match:
+        hours = int(match.group(1))
+        minutes = int(match.group(2))
+        seconds = float(match.group(3))
+        total = hours * 3600 + minutes * 60 + seconds
+        return max(total, 2.0)
+    return 5.0
+
+
+def _load_font(size: int):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "arial.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def make_animated_scene_frame(
+    scene_num: int,
+    total_scenes: int,
+    title: str,
+    bullets: list[str],
+    visual_note: str,
+    progress_ratio: float,
+) -> Image.Image:
     width, height = 1280, 720
-    img = Image.new("RGB", (width, height), color=(18, 22, 38))
-    draw = ImageDraw.Draw(img)
+    canvas = Image.new("RGB", (width, height), color=(15, 20, 36))
+    draw = ImageDraw.Draw(canvas)
 
-    # Top accent bar & card frame
-    draw.rectangle([0, 0, width, 14], fill=(99, 102, 241))
-    draw.rounded_rectangle([48, 44, width - 48, height - 44], radius=24, fill=(28, 34, 58), outline=(79, 70, 229), width=2)
+    # Subtle animated accent circles / motion orbs
+    t = max(0.0, min(1.0, progress_ratio))
+    orb_x = int(180 + math.sin(t * math.pi) * 140)
+    orb_y = int(140 + math.cos(t * math.pi * 2) * 35)
+    draw.ellipse([orb_x - 160, orb_y - 160, orb_x + 160, orb_y + 160], fill=(38, 46, 86))
 
-    font = ImageFont.load_default()
+    orb2_x = int(1060 - math.cos(t * math.pi) * 120)
+    orb2_y = int(540 + math.sin(t * math.pi * 2) * 30)
+    draw.ellipse([orb2_x - 190, orb2_y - 190, orb2_x + 190, orb2_y + 190], fill=(26, 54, 78))
 
-    draw.text((84, 76), f"SCENE {scene_num}", fill=(165, 180, 252), font=font)
-    wrapped_title = textwrap.fill(title or f"Scene {scene_num}", width=55)
-    draw.text((84, 106), wrapped_title, fill=(255, 255, 255), font=font)
+    # Main card with gentle zoom/pan motion
+    zoom = 1.0 + 0.025 * math.sin(t * math.pi)
+    margin_x = int(56 / zoom)
+    margin_y = int(48 / zoom)
+    draw.rounded_rectangle(
+        [margin_x, margin_y, width - margin_x, height - margin_y],
+        radius=26,
+        fill=(24, 30, 52),
+        outline=(99, 102, 241),
+        width=3,
+    )
 
-    y_cursor = 185
-    for b in (bullets or [])[:4]:
-        wrapped_b = textwrap.fill(f"• {b}", width=65)
-        draw.text((96, y_cursor), wrapped_b, fill=(226, 232, 240), font=font)
-        y_cursor += 75
+    badge_font = _load_font(20)
+    title_font = _load_font(38)
+    body_font = _load_font(26)
+    note_font = _load_font(20)
+
+    # Top scene pill & progress bar
+    draw.text((88, 76), f"SCENE {scene_num} OF {total_scenes}", fill=(165, 180, 252), font=badge_font)
+
+    bar_x0, bar_y0, bar_x1, bar_y1 = 88, 112, width - 88, 122
+    draw.rounded_rectangle([bar_x0, bar_y0, bar_x1, bar_y1], radius=5, fill=(51, 65, 85))
+    fill_w = max(12, int((bar_x1 - bar_x0) * t))
+    draw.rounded_rectangle([bar_x0, bar_y0, bar_x0 + fill_w, bar_y1], radius=5, fill=(99, 102, 241))
+
+    # Scene title
+    wrapped_title = textwrap.fill(title or f"Scene {scene_num}", width=42)
+    draw.text((88, 145), wrapped_title, fill=(255, 255, 255), font=title_font)
+
+    # Progressive reveal of bullet points
+    y_cursor = 255
+    clean_bullets = [b for b in (bullets or []) if str(b).strip()][:4]
+    visible_count = max(1, min(len(clean_bullets), int(t * (len(clean_bullets) + 0.6)) + 1))
+
+    for idx_b, b in enumerate(clean_bullets):
+        if idx_b >= visible_count:
+            break
+        wrapped_b = textwrap.fill(f"• {b}", width=58)
+        draw.text((104, y_cursor), wrapped_b, fill=(226, 232, 240), font=body_font)
+        y_cursor += 82
 
     if visual_note:
-        wrapped_v = textwrap.fill(f"Visual Cue: {visual_note}", width=75)
-        draw.text((84, height - 110), wrapped_v, fill=(148, 163, 184), font=font)
+        wrapped_v = textwrap.fill(f"Visual Focus: {visual_note}", width=76)
+        draw.text((88, height - 96), wrapped_v, fill=(148, 163, 184), font=note_font)
 
-    out = io.BytesIO()
-    img.save(out, format="PNG")
-    out.seek(0)
-    return out.read()
+    return canvas
+
+
+def build_animated_videobook_mp4(slides: list[dict], tts_lang: str, fps: int = 8) -> bytes:
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        segment_mp4s: list[str] = []
+        total_scenes = len(slides)
+
+        for idx, slide in enumerate(slides, start=1):
+            title = slide.get("scene_title", f"Scene {idx}")
+            visual = slide.get("visual_prompt", "")
+            bullets = slide.get("on_screen_bullets", [])
+            narration = (slide.get("narration", "") or "").strip() or title
+
+            # 1. Generate scene narration MP3
+            mp3_bytes = text_to_mp3_bytes(f"{title}. {narration}", tts_lang)
+            scene_mp3_path = os.path.join(tmpdir, f"scene_{idx}.mp3")
+            with open(scene_mp3_path, "wb") as f:
+                f.write(mp3_bytes)
+
+            duration = get_audio_duration_seconds(ffmpeg_exe, scene_mp3_path)
+            num_frames = max(fps * 2, int(math.ceil(duration * fps)))
+
+            # 2. Write animated frames to a raw video pipe via ffmpeg
+            silent_scene_mp4 = os.path.join(tmpdir, f"silent_{idx}.mp4")
+            vid_proc = subprocess.Popen(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-f", "image2pipe",
+                    "-vcodec", "png",
+                    "-r", str(fps),
+                    "-i", "-",
+                    "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p",
+                    "-preset", "ultrafast",
+                    silent_scene_mp4,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+
+            for frame_i in range(num_frames):
+                ratio = frame_i / max(1, num_frames - 1)
+                frame_img = make_animated_scene_frame(
+                    scene_num=idx,
+                    total_scenes=total_scenes,
+                    title=title,
+                    bullets=bullets,
+                    visual_note=visual,
+                    progress_ratio=ratio,
+                )
+                buf = io.BytesIO()
+                frame_img.save(buf, format="PNG")
+                vid_proc.stdin.write(buf.getvalue())
+
+            vid_proc.stdin.close()
+            vid_out, vid_err = vid_proc.communicate()
+            if vid_proc.returncode != 0:
+                raise RuntimeError(f"Frame encoding failed on scene {idx}: {vid_err.decode('utf-8', errors='ignore')}")
+
+            # 3. Combine silent animated scene + voiceover MP3
+            muxed_scene_mp4 = os.path.join(tmpdir, f"muxed_{idx}.mp4")
+            mux_proc = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-i", silent_scene_mp4,
+                    "-i", scene_mp3_path,
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-b:a", "128k",
+                    "-shortest",
+                    muxed_scene_mp4,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if mux_proc.returncode != 0:
+                raise RuntimeError(f"Audio muxing failed on scene {idx}: {mux_proc.stderr.decode('utf-8', errors='ignore')}")
+
+            segment_mp4s.append(muxed_scene_mp4)
+
+        # 4. Concatenate all scene MP4s into one continuous Video Book MP4
+        concat_list_path = os.path.join(tmpdir, "inputs.txt")
+        with open(concat_list_path, "w", encoding="utf-8") as lf:
+            for p in segment_mp4s:
+                safe_p = p.replace("'", "'\\''")
+                lf.write(f"file '{safe_p}'\n")
+
+        final_mp4_path = os.path.join(tmpdir, "noteforge_videobook.mp4")
+        concat_proc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", concat_list_path,
+                "-c", "copy",
+                final_mp4_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if concat_proc.returncode != 0:
+            # Re-encode fallback if stream copy concat fails
+            reenc_proc = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-f", "concat",
+                    "-safe", "0",
+                    "-i", concat_list_path,
+                    "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p",
+                    "-preset", "ultrafast",
+                    "-c:a", "aac",
+                    final_mp4_path,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if reenc_proc.returncode != 0:
+                raise RuntimeError(f"Video concatenation failed: {reenc_proc.stderr.decode('utf-8', errors='ignore')}")
+
+        with open(final_mp4_path, "rb") as vf:
+            return vf.read()
 
 
 def generate_videobook_slides(client: genai.Client, model: str, source_text: str, language: str, num_slides: int) -> list[dict]:
     prompt = f"""
 Create a {num_slides}-scene Video Book storyboard from the source material in {language}.
-Each scene will be shown as a visual slide with voiceover narration.
+Each scene will be rendered into a continuous animated video with voiceover narration.
 Return ONLY valid JSON as a list of objects with keys:
 - "scene_title": short title
 - "visual_prompt": visual description / layout note for the scene
@@ -240,9 +469,10 @@ Return ONLY valid JSON as a list of objects with keys:
 - "narration": 2-3 spoken sentences explaining the scene (plain text without markdown symbols)
 
 Source Material:
-{source_text[:35000]}
+{source_text[:30000]}
 """
-    response = client.models.generate_content(
+    response = call_gemini_with_retry(
+        client,
         model=model,
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
@@ -263,7 +493,8 @@ Return ONLY valid JSON as a list of objects with keys:
 Source Material:
 {source_text[:35000]}
 """
-    response = client.models.generate_content(
+    response = call_gemini_with_retry(
+        client,
         model=model,
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
@@ -281,8 +512,7 @@ for key, default in [
     ("audiobook_script", ""),
     ("audiobook_mp3", None),
     ("videobook_slides", []),
-    ("videobook_scene_audios", []),
-    ("videobook_full_mp3", None),
+    ("videobook_mp4", None),
     ("quiz_items", []),
 ]:
     if key not in st.session_state:
@@ -343,13 +573,20 @@ with st.sidebar:
 
     st.divider()
     st.markdown("**Included Studio Modes:**")
-    st.markdown("- 📄 Summary & Notes\n- 🃏 Flashcards\n- 🕸️ Concept Graph\n- 🎧 Audio Book (Full Voice MP3)\n- 🎬 Video Book (Slides + Voice)\n- 📝 Practice Quiz")
+    st.markdown(
+        "- 📄 Summary & Notes\n"
+        "- 🃏 Flashcards\n"
+        "- 🕸️ Concept Graph\n"
+        "- 🎧 Audio Book (Full Voice MP3)\n"
+        "- 🎬 Video Book (Single Animated MP4 + Voice)\n"
+        "- 📝 Practice Quiz"
+    )
 
 
 # --- Header ---
 st.markdown('<div class="main-header">🧠 NoteForge AI</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="sub-header">NotebookLM-inspired workspace — upload files or paste links & notes to generate summaries, flashcards, concept graphs, audio books, video books with voice, and quizzes.</div>',
+    '<div class="sub-header">NotebookLM-inspired workspace — upload files or paste links & notes to generate summaries, flashcards, concept graphs, audio books, continuous animated video books with voice, and quizzes.</div>',
     unsafe_allow_html=True,
 )
 
@@ -579,75 +816,43 @@ with tabs[3]:
 with tabs[4]:
     vb_col1, vb_col2 = st.columns([2, 1])
     with vb_col1:
-        num_slides = st.slider("Number of Video Book Scenes", min_value=3, max_value=8, value=5)
+        num_slides = st.slider("Number of Video Book Scenes", min_value=3, max_value=6, value=4)
     with vb_col2:
         st.write("")
         st.write("")
-        gen_vb = st.button("🎬 Generate Video Book", use_container_width=True)
+        gen_vb = st.button("🎬 Generate Animated Video Book", use_container_width=True)
 
     if gen_vb and ensure_ready():
-        with st.spinner("Creating Video Book slides & generating voiceovers..."):
+        with st.spinner("Generating storyboard, animating scenes, and rendering full MP4 video with voiceover..."):
             try:
                 client = get_client(api_key)
                 slides = generate_videobook_slides(
                     client, model_name, st.session_state["combined_source"], output_language, num_slides
                 )
-                scene_audios = []
-                full_script_parts = []
-                for idx, slide in enumerate(slides, start=1):
-                    title = slide.get("scene_title", f"Scene {idx}")
-                    narration = (slide.get("narration", "") or "").strip()
-                    full_script_parts.append(f"{title}. {narration}")
-                    scene_audios.append(text_to_mp3_bytes(narration or title, tts_lang))
-
-                full_narration = " ".join(full_script_parts).strip()
+                mp4_bytes = build_animated_videobook_mp4(slides, tts_lang=tts_lang, fps=8)
                 st.session_state["videobook_slides"] = slides
-                st.session_state["videobook_scene_audios"] = scene_audios
-                st.session_state["videobook_full_mp3"] = text_to_mp3_bytes(full_narration, tts_lang)
+                st.session_state["videobook_mp4"] = mp4_bytes
             except Exception as e:
                 st.error(f"Error generating video book: {e}")
 
-    if st.session_state["videobook_full_mp3"]:
-        st.markdown("### 🎙️ Complete Video Book Voiceover")
-        st.audio(st.session_state["videobook_full_mp3"], format="audio/mp3")
+    if st.session_state["videobook_mp4"]:
+        st.markdown("### 🎬 Complete Animated Video Book")
+        st.video(st.session_state["videobook_mp4"], format="video/mp4")
         st.download_button(
-            "⬇️ Download Full Video Voiceover (.mp3)",
-            data=st.session_state["videobook_full_mp3"],
-            file_name="noteforge_videobook_voice.mp3",
-            mime="audio/mpeg",
+            "⬇️ Download Animated Video Book (.mp4)",
+            data=st.session_state["videobook_mp4"],
+            file_name="noteforge_videobook.mp4",
+            mime="video/mp4",
         )
-        st.divider()
 
     if st.session_state["videobook_slides"]:
-        scene_audios = st.session_state.get("videobook_scene_audios", [])
-        for idx, slide in enumerate(st.session_state["videobook_slides"], start=1):
-            title = slide.get("scene_title", f"Scene {idx}")
-            visual = slide.get("visual_prompt", "")
-            bullets = slide.get("on_screen_bullets", [])
-            narration = slide.get("narration", "")
-
-            st.markdown(
-                f"""
-                <div class="slide-card">
-                    <h4>Scene {idx}: {title}</h4>
-                    <p><strong>Visual Direction:</strong> {visual}</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-            slide_img = render_slide_image(idx, title, bullets, visual)
-            st.image(slide_img, use_container_width=True)
-
-            if bullets:
-                for b in bullets:
+        with st.expander("View Scene Breakdown & Narration Script"):
+            for idx, slide in enumerate(st.session_state["videobook_slides"], start=1):
+                st.markdown(f"**Scene {idx}: {slide.get('scene_title', '')}**")
+                for b in slide.get("on_screen_bullets", []):
                     st.markdown(f"- {b}")
-            if narration:
-                st.markdown(f"**Voiceover Script:** {narration}")
-
-            if idx - 1 < len(scene_audios) and scene_audios[idx - 1]:
-                st.audio(scene_audios[idx - 1], format="audio/mp3")
-            st.divider()
+                st.markdown(f"*Narration:* {slide.get('narration', '')}")
+                st.divider()
 
 
 # --- Tab 6: Quiz ---
