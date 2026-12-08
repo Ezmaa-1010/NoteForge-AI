@@ -1,0 +1,8 @@
+streamlit>=1.40.0
+google-genai>=1.0.0
+pypdf>=4.0.0
+python-docx>=1.1.0
+gTTS>=2.5.0
+graphviz>=0.20.3
+requests>=2.32.0
+beautifulsoup4>=4.12.0
